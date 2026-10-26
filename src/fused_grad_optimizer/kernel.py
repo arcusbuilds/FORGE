@@ -321,8 +321,39 @@ def _fused_grad_adamw_kernel(
 # AdamW kernel with INT8 quantized optimizer states (m, v)
 # ---------------------------------------------------------------------------
 
+def _int8_fused_configs():
+    # Each tile size with and without PREFETCH of the optimizer state.
+    return [triton.Config({**c.kwargs, 'PREFETCH': pf}, num_warps=c.num_warps, num_stages=c.num_stages)
+            for c in _fused_configs() for pf in (False, True)]
+
+
+def _prune_qblock(configs, named_args, **kwargs):
+    # The (BLOCK_V, BLOCK_H // QBLOCK, QBLOCK) view needs whole quant groups per tile.
+    qb = kwargs.get('QBLOCK', named_args.get('QBLOCK'))
+    return [c for c in configs if c.kwargs['BLOCK_H'] % qb == 0]
+
+
+@triton.jit
+def _requant_int8(x, BLOCK_V: tl.constexpr, BLOCK_H: tl.constexpr, QBLOCK: tl.constexpr):
+    """Per-(row, QBLOCK group) absmax int8 quantization of a (BLOCK_V, BLOCK_H) tile."""
+    BPT: tl.constexpr = BLOCK_H // QBLOCK
+    x3 = tl.reshape(x, (BLOCK_V, BPT, QBLOCK))
+    scale = tl.max(tl.abs(x3), axis=2) / 127.0 + 1e-12
+    q = tl.extra.cuda.libdevice.rint(x3 / scale[:, :, None]).to(tl.int32)
+    q = tl.minimum(tl.maximum(q, -127), 127)
+    return tl.reshape(q, (BLOCK_V, BLOCK_H)).to(tl.int8), scale
+
+
+@triton.jit
+def _dequant_int8(q, scale, BLOCK_V: tl.constexpr, BLOCK_H: tl.constexpr, QBLOCK: tl.constexpr):
+    BPT: tl.constexpr = BLOCK_H // QBLOCK
+    x3 = tl.reshape(q.to(tl.float32), (BLOCK_V, BPT, QBLOCK)) * scale[:, :, None]
+    return tl.reshape(x3, (BLOCK_V, BLOCK_H))
+
+
 @triton.autotune(
-    configs=_fused_configs(), key=['BT', 'V', 'H'],
+    configs=_int8_fused_configs(), key=['BT', 'V', 'H'],
+    prune_configs_by={'early_config_prune': _prune_qblock},
     restore_value=['weight_ptr', 'm_q_ptr', 'v_q_ptr', 'm_scale_ptr', 'v_scale_ptr'],
 )
 @triton.jit
@@ -352,6 +383,7 @@ def _fused_grad_adamw_int8state_kernel(
     BLOCK_BT: tl.constexpr,
     GROUP_SIZE_V: tl.constexpr,
     QBLOCK: tl.constexpr,
+    PREFETCH: tl.constexpr,
 ):
     """
     Fused grad+AdamW with int8 block-wise quantized optimizer states.
@@ -359,6 +391,9 @@ def _fused_grad_adamw_int8state_kernel(
       - m, v are stored as int8 + fp32 absmax scales (per QBLOCK columns)
       - Dequantize m, v on load; requantize on store
       - Weight is still stored/updated in its original dtype (bf16)
+    Scales are handled per group through a (BLOCK_V, BLOCK_H // QBLOCK, QBLOCK)
+    view: one scale load per group and one full-tile store, instead of a scale
+    load per element and one masked pass per group.
     """
     # Grouped tile ordering for L2 cache reuse
     pid = tl.program_id(0)
@@ -376,6 +411,22 @@ def _fused_grad_adamw_int8state_kernel(
     v_mask = v_off < V
     h_mask = h_off < H
     tile_mask = v_mask[:, None] & h_mask[None, :]
+
+    w_offsets = v_off[:, None] * w_stride_v + h_off[None, :] * w_stride_h
+    mq_offsets = v_off[:, None] * mq_stride_v + h_off[None, :] * mq_stride_h
+    BPT: tl.constexpr = BLOCK_H // QBLOCK
+    sc_col = pid_h * BPT + tl.arange(0, BPT)  # one scale column per QBLOCK group
+    sc_offsets = v_off[:, None] * ms_stride_v + sc_col[None, :] * ms_stride_h
+    sc_mask = v_mask[:, None] & (sc_col[None, :] < H // QBLOCK)
+
+    # PREFETCH: issue the state loads before the GEMM loop so their latency
+    # overlaps the matmul instead of following it (evict_first: single-use).
+    if PREFETCH:
+        w_raw = tl.load(weight_ptr + w_offsets, mask=tile_mask, other=0.0, eviction_policy="evict_first")
+        m_int8 = tl.load(m_q_ptr + mq_offsets, mask=tile_mask, other=0, eviction_policy="evict_first")
+        v_int8 = tl.load(v_q_ptr + mq_offsets, mask=tile_mask, other=0, eviction_policy="evict_first")
+        m_scales = tl.load(m_scale_ptr + sc_offsets, mask=sc_mask, other=1.0, eviction_policy="evict_first")
+        v_scales = tl.load(v_scale_ptr + sc_offsets, mask=sc_mask, other=1.0, eviction_policy="evict_first")
 
     # --- Step 1: gradient accumulation in registers ---
     grad_acc = tl.zeros((BLOCK_V, BLOCK_H), dtype=tl.float32)
@@ -402,30 +453,20 @@ def _fused_grad_adamw_int8state_kernel(
 
         grad_acc += tl.dot(go, inp, out_dtype=tl.float32)
 
-    # --- Step 2: load weight (evict_first: single-use per step) ---
-    w_offsets = v_off[:, None] * w_stride_v + h_off[None, :] * w_stride_h
-    w_raw = tl.load(weight_ptr + w_offsets, mask=tile_mask, other=0.0, eviction_policy="evict_first")
+    # --- Step 2-3: load weight + int8 states, dequantize ---
+    if not PREFETCH:
+        w_raw = tl.load(weight_ptr + w_offsets, mask=tile_mask, other=0.0, eviction_policy="evict_first")
+        m_int8 = tl.load(m_q_ptr + mq_offsets, mask=tile_mask, other=0, eviction_policy="evict_first")
+        v_int8 = tl.load(v_q_ptr + mq_offsets, mask=tile_mask, other=0, eviction_policy="evict_first")
+        m_scales = tl.load(m_scale_ptr + sc_offsets, mask=sc_mask, other=1.0, eviction_policy="evict_first")
+        v_scales = tl.load(v_scale_ptr + sc_offsets, mask=sc_mask, other=1.0, eviction_policy="evict_first")
     w = w_raw.to(tl.float32)
 
-    # --- Step 3: dequantize m and v from int8 (evict_first: single-use) ---
-    mq_offsets = v_off[:, None] * mq_stride_v + h_off[None, :] * mq_stride_h
-    h_local = tl.arange(0, BLOCK_H)
-    BPT: tl.constexpr = BLOCK_H // QBLOCK
-    scale_col = pid_h * BPT + h_local // QBLOCK  # per-element scale column
-
-    m_int8 = tl.load(m_q_ptr + mq_offsets, mask=tile_mask, other=0, eviction_policy="evict_first")
-    v_int8 = tl.load(v_q_ptr + mq_offsets, mask=tile_mask, other=0, eviction_policy="evict_first")
-
-    sc_ptrs_m = m_scale_ptr + v_off[:, None] * ms_stride_v + scale_col[None, :] * ms_stride_h
-    sc_ptrs_v = v_scale_ptr + v_off[:, None] * ms_stride_v + scale_col[None, :] * ms_stride_h
-    m_scales = tl.load(sc_ptrs_m, mask=tile_mask, other=1.0, eviction_policy="evict_first")
-    v_scales = tl.load(sc_ptrs_v, mask=tile_mask, other=1.0, eviction_policy="evict_first")
-
-    m = m_int8.to(tl.float32) * m_scales
+    m = _dequant_int8(m_int8, m_scales, BLOCK_V, BLOCK_H, QBLOCK)
     # v (second moment) is always non-negative; int8 round-trip can map small
     # values to 0, which makes sqrt(v_hat)≈0 and blows up the AdamW step.
     # Floor at 1e-8 so the denominator stays sane after quantization.
-    v = tl.maximum(v_int8.to(tl.float32) * v_scales, 1e-8)
+    v = tl.maximum(_dequant_int8(v_int8, v_scales, BLOCK_V, BLOCK_H, QBLOCK), 1e-8)
 
     # --- Step 4: AdamW update (identical math) ---
     m = beta1 * m + (1.0 - beta1) * grad_acc
@@ -440,42 +481,15 @@ def _fused_grad_adamw_int8state_kernel(
     # --- Step 5: store weight (evict_first: don't pollute cache) ---
     tl.store(weight_ptr + w_offsets, w.to(w_raw.dtype), mask=tile_mask, eviction_policy="evict_first")
 
-    # --- Step 6: requantize and store m ---
-    # Optimized: tl.extra.cuda.libdevice.rint for 1-op rounding (vs 5 ops manual)
-    m_abs = tl.abs(m)
-    for qb in tl.static_range(BLOCK_H // QBLOCK):
-        qb_mask = (h_local >= qb * QBLOCK) & (h_local < (qb + 1) * QBLOCK)
-        m_abs_qb = tl.where(qb_mask[None, :], m_abs, 0.0)
-        qb_absmax = tl.max(m_abs_qb, axis=1)
-        qb_scale = qb_absmax / 127.0 + 1e-12
-
-        sc = pid_h * BPT + qb
-        tl.store(m_scale_ptr + v_off * ms_stride_v + sc * ms_stride_h,
-                 qb_scale, mask=v_mask)
-
-        m_div = tl.where(qb_mask[None, :], m / qb_scale[:, None], 0.0)
-        m_q_val = tl.extra.cuda.libdevice.rint(m_div).to(tl.int32)
-        m_q_val = tl.minimum(tl.maximum(m_q_val, -127), 127)
-        tl.store(m_q_ptr + mq_offsets, m_q_val.to(tl.int8),
-                 mask=tile_mask & qb_mask[None, :])
-
-    # --- Step 7: requantize and store v ---
-    v_abs = tl.abs(v)
-    for qb in tl.static_range(BLOCK_H // QBLOCK):
-        qb_mask = (h_local >= qb * QBLOCK) & (h_local < (qb + 1) * QBLOCK)
-        v_abs_qb = tl.where(qb_mask[None, :], v_abs, 0.0)
-        qb_absmax = tl.max(v_abs_qb, axis=1)
-        qb_scale = qb_absmax / 127.0 + 1e-12
-
-        sc = pid_h * BPT + qb
-        tl.store(v_scale_ptr + v_off * ms_stride_v + sc * ms_stride_h,
-                 qb_scale, mask=v_mask)
-
-        v_div = tl.where(qb_mask[None, :], v / qb_scale[:, None], 0.0)
-        v_q_val = tl.extra.cuda.libdevice.rint(v_div).to(tl.int32)
-        v_q_val = tl.minimum(tl.maximum(v_q_val, -127), 127)
-        tl.store(v_q_ptr + mq_offsets, v_q_val.to(tl.int8),
-                 mask=tile_mask & qb_mask[None, :])
+    # --- Step 6-7: requantize and store m, v ---
+    # sc_mask also bounds the scale column, so a ragged last tile never writes
+    # its padding group's scale into the next row.
+    m_q, m_sc = _requant_int8(m, BLOCK_V, BLOCK_H, QBLOCK)
+    tl.store(m_scale_ptr + sc_offsets, m_sc, mask=sc_mask)
+    tl.store(m_q_ptr + mq_offsets, m_q, mask=tile_mask)
+    v_q, v_sc = _requant_int8(v, BLOCK_V, BLOCK_H, QBLOCK)
+    tl.store(v_scale_ptr + sc_offsets, v_sc, mask=sc_mask)
+    tl.store(v_q_ptr + mq_offsets, v_q, mask=tile_mask)
 
 
 # ---------------------------------------------------------------------------
